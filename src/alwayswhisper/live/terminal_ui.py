@@ -42,7 +42,9 @@ MESSAGES = {
     "model": ("\nModel: {model}", "\nモデル: {model}"),
     "microphone_start": ("Starting microphone. Allow microphone access if macOS asks.", "マイクを起動します。アクセスを求められたら許可してください。"),
     "model_load": ("The model loads on your first speech; if uncached, it downloads automatically.", "最初の発話でモデルを読み込みます。未取得の場合は自動ダウンロードで時間がかかります。"),
+    "api_connect": ("Connecting to OpenAI Realtime API (streaming word-by-word mode).", "OpenAI Realtime API に接続します（逐次文字表示モード）。"),
     "speak": ("Speak normally, then pause briefly. Text appears below and saves automatically.", "話して少し間を置くと、認識結果が表示されて自動保存されます。"),
+    "speak_streaming": ("Speak normally. Recognized words stream live as you speak and save automatically.", "普通に話すと、認識された単語からリアルタイムに逐次表示されて自動保存されます。"),
     "stop": ("Stop: Ctrl-C (wait for pending transcription to finish).\n", "停止: Ctrl-C（残りの文字起こしが終わるまでお待ちください）。\n"),
     "listening": ("Microphone: {name} — receiving audio.", "マイク: {name} — 音声を受け付けています。"),
     "finishing": ("\nFinishing pending transcription…", "\n残りの文字起こしを保存しています…"),
@@ -59,7 +61,8 @@ def message(ui_language, key, **values):
 def print_session_guide(language, *, directory, command, recognition_language,
                         prompt=None, prompt_file=None, bundled_prompt=False,
                         glossary_option="--glossary", inline_option=None,
-                        microphone=None, model=None, async_caption_translation=False):
+                        microphone=None, model=None, async_caption_translation=False,
+                        streaming_api=False):
     def say(key, **values):
         print(message(language, key, **values))
     say("title")
@@ -108,8 +111,8 @@ def print_session_guide(language, *, directory, command, recognition_language,
     if model:
         say("model", model=model)
     say("microphone_start")
-    say("model_load")
-    say("speak")
+    say("api_connect" if streaming_api else "model_load")
+    say("speak_streaming" if streaming_api else "speak")
     say("stop")
     # Finish the guide before the worker can print recognition output.
     print(end="", flush=True)

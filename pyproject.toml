@@ -44,7 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-api = ["openai>=1.0", "pydub>=0.25.1", "python-dotenv>=1.0"]
+api = ["openai>=1.0", "pydub>=0.25.1", "python-dotenv>=1.0", "websockets>=14.0"]
 dev = ["pytest>=8.0"]
 live = [
     "sounddevice>=0.5; sys_platform == 'darwin'",

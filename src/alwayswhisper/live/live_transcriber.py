@@ -1184,6 +1184,8 @@ def clean_transcription(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB
 # this known-good default instead of cfg["model"]. Mirrors
 # live_avatar.WHISPER_DEFAULT_MODEL.
 _WHISPER_FALLBACK_MODEL = "mlx-community/whisper-large-v3-mlx"
+_WHISPER_API_DEFAULT_MODEL = "gpt-realtime-whisper"
+SWITCHABLE_ENGINES = ("whisper", "whisper-api")
 
 
 def _make_transcribe_fn(cfg):
@@ -1317,7 +1319,7 @@ def _emit_display(display_q, event):
         pass
 
 
-def _worker(q, cfg, display_q=None, language_state=None):
+def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
     """Child-process entrypoint (must be a module-level function so
     multiprocessing's spawn context can pickle it by reference).
 
@@ -1357,12 +1359,19 @@ def _worker(q, cfg, display_q=None, language_state=None):
     the finally block below, already terminates whatever line is still open
     at that point.
     """
-    print(f"[transcribe] loading model {cfg['model']} (engine: {cfg.get('engine', 'whisper')}) ...",
-          flush=True)
-    transcribe_fn, engine = _make_transcribe_fn(cfg)
     cfg.setdefault("async_caption_translation_enabled", cfg.get("async_caption_translation", False))
     cfg["async_caption_translation"] = bool(
         cfg["async_caption_translation_enabled"] and cfg["language"] in TRANSLATION_MODES)
+
+    local_model = cfg.get("local_model") or (
+        cfg["model"] if cfg.get("engine", "whisper") != "whisper-api" else _WHISPER_FALLBACK_MODEL
+    )
+    api_model = cfg.get("api_model") or (
+        cfg["model"] if cfg.get("engine") == "whisper-api" else _WHISPER_API_DEFAULT_MODEL
+    )
+    local_decoder = None
+    transcribe_fn = None
+    engine = cfg.get("engine", "whisper")
 
     buf = SegmentBuffer(cfg["sr"], silence_sec=cfg["silence_sec"], min_speech_sec=cfg["min_speech_sec"],
                          max_sec=cfg["max_sec"], pre_roll_sec=cfg["pre_roll_sec"],
@@ -1380,6 +1389,12 @@ def _worker(q, cfg, display_q=None, language_state=None):
     # did the speaker stop talking" for the timing line. Stays None until the
     # first chunk arrives; a timing line printed before that reports lag 0.
     audio_t0 = None
+
+    def _set_engine_state(eng):
+        if engine_state is not None and eng in SWITCHABLE_ENGINES:
+            engine_state.value = SWITCHABLE_ENGINES.index(eng) + 1
+
+    _set_engine_state(cfg.get("engine", "whisper"))
 
     def _transcribe_and_write(seg):
         nonlocal model_ready, last_display_end_s, display_line_open, utterance_id
@@ -1483,14 +1498,39 @@ def _worker(q, cfg, display_q=None, language_state=None):
         except Exception as e:  # one bad segment must not kill the transcript
             print(f"[transcribe] segment failed: {e}", flush=True)
 
-    try:
+    def _run_local_loop():
+        nonlocal local_decoder, transcribe_fn, engine, audio_t0
+        nonlocal display_line_open, last_display_end_s
+        if local_decoder is None:
+            print(f"[transcribe] loading model {cfg['model']} (engine: {cfg.get('engine', 'whisper')}) ...",
+                  flush=True)
+            local_decoder = _make_transcribe_fn(cfg)
+        transcribe_fn, engine = local_decoder
         while True:
             item = q.get()
             if item is None:
                 final = buf.flush()
                 if final is not None:
                     _transcribe_and_write(final)
-                break
+                return None
+            if (isinstance(item, tuple) and len(item) == 2
+                    and isinstance(item[0], str) and item[0] == "set_engine"):
+                new_engine = item[1]
+                if new_engine not in SWITCHABLE_ENGINES:
+                    continue
+                if new_engine == cfg.get("engine", "whisper"):
+                    _set_engine_state(new_engine)
+                    _emit_display(display_q, ("engine", new_engine))
+                    continue
+                final = buf.flush()
+                if final is not None:
+                    _transcribe_and_write(final)
+                if display_line_open:
+                    print(flush=True)
+                _emit_display(display_q, ("eos",))
+                display_line_open = False
+                last_display_end_s = None
+                return new_engine
             if (isinstance(item, tuple) and len(item) == 2
                     and isinstance(item[0], str) and item[0] == "set_language"):
                 language = item[1]
@@ -1539,6 +1579,35 @@ def _worker(q, cfg, display_q=None, language_state=None):
                 writer.maybe_flush(buf.pos_s, wall_now=wall_now)
             else:
                 writer.maybe_flush(buf.pos_s)
+
+    try:
+        while True:
+            current_engine = cfg.get("engine", "whisper")
+            if current_engine == "whisper-api":
+                from . import openai_realtime_transcriber as _rt
+
+                print(f"[transcribe] connecting OpenAI Realtime API ({cfg['model']}, engine: whisper-api) ...",
+                      flush=True)
+                next_engine = _rt.run_realtime_worker(
+                    q,
+                    cfg,
+                    display_q=display_q,
+                    language_state=language_state,
+                    writer=writer,
+                    emit_display=_emit_display,
+                    clean_text_fn=lambda raw: clean_transcription({"text": raw}, prompt=cfg.get("prompt")),
+                    translate_fn=_translated_display_text,
+                    close_writer=False,
+                )
+            else:
+                next_engine = _run_local_loop()
+            if next_engine is None:
+                break
+            cfg["engine"] = next_engine
+            cfg["model"] = api_model if next_engine == "whisper-api" else local_model
+            _set_engine_state(next_engine)
+            _emit_display(display_q, ("engine", next_engine))
+            print(f"[transcribe] engine → {next_engine} ({cfg['model']})", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         # Ctrl-C reaches the whole foreground process group, so this child gets
         # it too -- usually while blocked in q.get() above. Shutdown is the
@@ -1561,7 +1630,7 @@ class LiveTranscriber:
     def __init__(self, sr, model, language, out_dir, prompt=None, engine="whisper", display_mode="word",
                  display_queue=None, timing=False, gate=GATE_DEFAULT,
                  max_sec=MAX_SEC_DEFAULT, silence_sec=SILENCE_SEC_DEFAULT,
-                 translate_backend="local", async_caption_translation=False):
+                 translate_backend="local", async_caption_translation=False, api_delay="low"):
         os.makedirs(out_dir, exist_ok=True)
         started = datetime.datetime.now()
         stamp = started.strftime("%Y%m%d_%H%M%S")
@@ -1596,8 +1665,9 @@ class LiveTranscriber:
             "translate_backend": translate_backend,
             "async_caption_translation": bool(async_caption_translation and language in TRANSLATION_MODES),
             "async_caption_translation_enabled": bool(async_caption_translation),
-            "engine": engine,   # "whisper" (default) or "qwen" -- see _make_transcribe_fn
-            "display_mode": display_mode,  # terminal-only "word" (default) or "sentence"
+            "engine": engine,   # "whisper" (default), "qwen", or "whisper-api"
+            "display_mode": display_mode,  # "word" (default; streaming for whisper-api) or "sentence"
+            "api_delay": api_delay,  # OpenAI gpt-realtime-whisper latency/accuracy knob
             # Diagnostic per-segment timing on stderr (--transcribe-timing).
             "timing": timing,
             "prompt": prompt,   # Whisper initial_prompt: glossary/vocab bias (None = off)
@@ -1634,15 +1704,55 @@ class LiveTranscriber:
         self._queue = None
         self._proc = None
         self._language_state = None
+        self._engine_state = None
 
     def start(self):
         ctx = multiprocessing.get_context("spawn")
         self._queue = ctx.Queue(maxsize=4096)
         self._language_state = ctx.Value("i", 0)
+        initial_engine = self.cfg.get("engine", "whisper")
+        initial_engine_code = (
+            SWITCHABLE_ENGINES.index(initial_engine) + 1
+            if initial_engine in SWITCHABLE_ENGINES else 0
+        )
+        self._engine_state = ctx.Value("i", initial_engine_code)
         self._proc = ctx.Process(target=_worker,
-                                 args=(self._queue, self.cfg, self.display_queue, self._language_state),
+                                 args=(self._queue, self.cfg, self.display_queue,
+                                       self._language_state, self._engine_state),
                                  daemon=True)
         self._proc.start()
+
+    def get_engine(self):
+        """Applied worker engine, also reliable when the caption queue was full."""
+        code = self._engine_state.value if self._engine_state is not None else 0
+        return (SWITCHABLE_ENGINES[code - 1] if 1 <= code <= len(SWITCHABLE_ENGINES)
+                else self.cfg.get("engine", "whisper"))
+
+    def set_engine(self, engine):
+        """Enqueue a bounded, nonblocking engine switch without restarting audio capture."""
+        if engine not in SWITCHABLE_ENGINES:
+            raise ValueError("engine must be whisper or whisper-api")
+        if engine == "whisper-api":
+            import importlib.util
+            from . import openai_realtime_transcriber
+            if importlib.util.find_spec("websockets") is None:
+                raise RuntimeError("Install OpenAI Realtime support with: pip install 'alwayswhisper[api]'")
+            if not openai_realtime_transcriber.resolve_api_key():
+                raise RuntimeError("OPENAI_API_KEY is not set (add it to your environment or .env)")
+        elif engine == "whisper":
+            import importlib.util
+            import platform
+            if platform.machine() != "arm64":
+                raise RuntimeError("Local MLX Whisper requires Apple Silicon.")
+            if importlib.util.find_spec("mlx_whisper") is None:
+                raise RuntimeError("Install local ASR with: pip install 'alwayswhisper[live]'")
+        if self._queue is None or self._proc is None or not self._proc.is_alive():
+            raise RuntimeError("文字起こしプロセスが動作していません")
+        try:
+            self._queue.put_nowait(("set_engine", engine))
+        except queue.Full:
+            raise RuntimeError("音声処理キューがいっぱいです。少し待ってから再度切り替えてください") from None
+        return True
 
 
     def get_language(self):
