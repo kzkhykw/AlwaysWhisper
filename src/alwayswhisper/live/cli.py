@@ -16,6 +16,38 @@ from .terminal_ui import message, print_session_guide
 from .transcription_modes import TRANSLATION_MODES
 
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-mlx"
+API_DEFAULT_MODEL = "gpt-realtime-whisper"
+_ENGINE_DEFAULT_MODELS = {
+    "whisper": DEFAULT_MODEL,
+    "whisper-api": API_DEFAULT_MODEL,
+}
+
+
+class _TrackExplicitEngineAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_engine_explicit", True)
+
+
+def _resolve_model(engine, explicit):
+    if explicit:
+        return explicit
+    return _ENGINE_DEFAULT_MODELS[engine]
+
+
+def _apply_live_settings(args):
+    from .live_settings import load_settings
+    settings = load_settings()
+    if (not getattr(args, "_engine_explicit", False)
+            and getattr(args, "engine", "whisper") == "whisper"
+            and settings.transcribe_engine == "whisper-api"):
+        from . import openai_realtime_transcriber
+        if (importlib.util.find_spec("websockets") is not None
+                and openai_realtime_transcriber.resolve_api_key()):
+            args.engine = "whisper-api"
+        else:
+            print("[live-settings] Saved OpenAI Whisper API engine requires websockets and "
+                  "OPENAI_API_KEY; falling back to local Whisper.", file=sys.stderr)
 
 
 def positive_float(value):
@@ -39,7 +71,21 @@ def configure_parser(parser):
                         help="capture playback only from this running app (repeatable; e.g. us.zoom.xos)")
     parser.add_argument("--list-devices", action="store_true", help="list microphone devices and exit")
     parser.add_argument("--sample-rate", type=positive_float, default=None)
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="MLX Whisper model repository")
+    parser.add_argument("--engine", choices=list(_ENGINE_DEFAULT_MODELS), default="whisper",
+                        action=_TrackExplicitEngineAction,
+                        help="transcription engine: whisper (default, local MLX Whisper) or "
+                             "whisper-api (OpenAI Realtime API streaming word-by-word transcription)")
+    parser.add_argument("--model", default=None,
+                        help="ASR model id; default depends on --engine "
+                             f"(whisper: {DEFAULT_MODEL}; whisper-api: {API_DEFAULT_MODEL}, "
+                             "also supports gpt-4o-transcribe / gpt-4o-mini-transcribe / whisper-1)")
+    parser.add_argument("--display", choices=("word", "sentence"), default="word",
+                        help="display granularity: word (default; streams incremental deltas with "
+                             "whisper-api) or sentence")
+    parser.add_argument("--api-delay", choices=("minimal", "low", "medium", "high", "xhigh"),
+                        default="low",
+                        help="OpenAI Realtime streaming delay/accuracy trade-off for "
+                             "gpt-realtime-whisper (default: low)")
     parser.add_argument("--language", default="ja",
                         help="ja: Japanese; en: English; en-ja: English to Japanese; "
                              "ja-en: Japanese to English; auto: detect. Press I on the active island to cycle modes")
@@ -64,12 +110,15 @@ def configure_parser(parser):
 
 
 def print_startup(args, directory, microphone, prompt):
+    engine = getattr(args, "engine", "whisper")
+    model = _resolve_model(engine, args.model)
     print_session_guide(
         args.ui_language or "en", directory=directory, command="alwayswhisper live",
-        recognition_language=args.language, microphone=microphone, model=args.model,
+        recognition_language=args.language, microphone=microphone, model=model,
         prompt=prompt, prompt_file=args.glossary,
         async_caption_translation=(args.captions and args.async_caption_translation
-                                   and args.language in TRANSLATION_MODES))
+                                   and args.language in TRANSLATION_MODES),
+        streaming_api=(engine == "whisper-api"))
 
 
 @contextmanager
@@ -139,10 +188,20 @@ def run(args):
     if args.list_devices:
         print(sd.query_devices())
         return
-    if platform.machine() != "arm64":
-        raise RuntimeError("Live transcription uses MLX Whisper and requires Apple Silicon.")
-    if importlib.util.find_spec("mlx_whisper") is None:
-        raise RuntimeError("Install local ASR with: pip install 'alwayswhisper[live]'")
+    _apply_live_settings(args)
+    engine = getattr(args, "engine", "whisper")
+    model = _resolve_model(engine, args.model)
+    if engine == "whisper-api":
+        from . import openai_realtime_transcriber
+        if importlib.util.find_spec("websockets") is None:
+            raise RuntimeError("Install OpenAI Realtime support with: pip install 'alwayswhisper[api]'")
+        if not openai_realtime_transcriber.resolve_api_key():
+            raise RuntimeError("OPENAI_API_KEY is not set (add it to your environment or .env)")
+    else:
+        if platform.machine() != "arm64":
+            raise RuntimeError("Live transcription uses MLX Whisper and requires Apple Silicon.")
+        if importlib.util.find_spec("mlx_whisper") is None:
+            raise RuntimeError("Install local ASR with: pip install 'alwayswhisper[live]'")
     if args.captions:
         caption_overlay._require_appkit()
     device = int(args.device) if args.device and args.device.isdecimal() else args.device
@@ -169,12 +228,14 @@ def run(args):
         health_check = getattr(tap, "raise_if_failed", None)
         display_queue = multiprocessing.get_context("spawn").Queue(maxsize=512) if args.captions else None
         transcriber = LiveTranscriber(
-            sr, args.model, None if args.language == "auto" else args.language,
-            str(directory), prompt=prompt,
+            sr, model, None if args.language == "auto" else args.language,
+            str(directory), prompt=prompt, engine=engine,
+            display_mode=getattr(args, "display", "word"),
             display_queue=display_queue, gate=args.gate,
             max_sec=args.max_sec, silence_sec=args.silence_sec,
             translate_backend="local",
             async_caption_translation=args.captions and args.async_caption_translation,
+            api_delay=getattr(args, "api_delay", "low"),
         )
         tap.on_chunk = transcriber.feed
         try:
@@ -187,7 +248,11 @@ def run(args):
                         level_source=transcriber.get_audio_level,
                         translate_backend=args.translate_backend,
                         auto_translate=args.async_caption_translation, language=args.language,
-                        language_change=transcriber.set_language, language_source=transcriber.get_language,
+                        language_change=getattr(transcriber, "set_language", None),
+                        language_source=getattr(transcriber, "get_language", None),
+                        engine=engine,
+                        engine_change=getattr(transcriber, "set_engine", None),
+                        engine_source=getattr(transcriber, "get_engine", None),
                         health_check=health_check,
                     )
                 else:

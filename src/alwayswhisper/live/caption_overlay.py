@@ -15,12 +15,13 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
 
 from . import translator   # stdlib-only sibling module; safe to import headlessly
 from . import live_input  # input permission is requested only when Live Input is enabled
+from . import live_settings as ls
 from .transcription_modes import (LANGUAGE_MODES, TRANSLATION_MODES, MODE_LABELS,
                                  MODE_DESCRIPTIONS, next_language_mode)
 
@@ -639,6 +640,10 @@ def _get_scrollable_container_view_class():
 
             def acceptsFirstMouse_(self, event):
                 return True
+
+            def menuForEvent_(self, event):
+                callback = getattr(self, "on_context_menu", None)
+                return callback() if callback is not None else None
 
             def hitTest_(self, point):
                 hit = objc.super(_CaptionStackContainerView, self).hitTest_(point)
@@ -1799,6 +1804,13 @@ def _make_translate_icon_view(rect, state):
     return _make_icon_view(rect, symbol_name, description, fallback)
 
 
+def _make_settings_icon_view(rect):
+    view = _make_icon_view(rect, "gearshape", "音声入力の設定", "⚙")
+    view.setToolTip_("音声入力の設定")
+    view.setAccessibilityLabel_("音声入力の設定")
+    return view
+
+
 def _make_language_view(rect, language, pending):
     import AppKit
     label = _make_row_label(10)
@@ -1971,6 +1983,11 @@ class _IslandSurface:
             self.body_views.append((chip, (cx, cy, cw, ch)))
         self.content.live_input_views = []
         self.content.header_control_views = []
+        self.settings_view = _make_settings_icon_view(
+            _island_live_input_rect((0, 0, target[2], target[3]), anchor)
+        )
+        self.content.addSubview_(self.settings_view)
+        self.content.header_control_views.append(self.settings_view)
         self.language_view = None
         if decor.language is not None:
             self.language_view = _make_language_view(
@@ -2043,6 +2060,9 @@ class _IslandSurface:
         wing_width = (w - self.anchor.camera_width) / 2
         inset = max(8.0, min(36.0, (wing_width - 20) / 2))
         sy = h - self.anchor.header_height / 2 - 10
+        if getattr(self, "settings_view", None) is not None:
+            self.settings_view.setFrame_(AppKit.NSMakeRect(
+                *_island_live_input_rect((0, 0, w, h), self.anchor)))
         if self.language_view is not None:
             self.language_view.setFrame_(AppKit.NSMakeRect(
                 *_island_language_rect((0, 0, w, h), self.anchor)))
@@ -2150,6 +2170,16 @@ class _AppKitRenderer:
     @property
     def live_input_frame(self):
         return None  # pencil control removed; no invisible click target remains
+
+    @property
+    def settings_frame(self):
+        if self.island is None or self.island.animating or self.island.anchor is None:
+            return None
+        frame = self.panel.frame()
+        return _island_live_input_rect(
+            (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+            self.island.anchor,
+        )
 
     @property
     def control_frame(self):
@@ -2375,10 +2405,20 @@ class _OverlayController:
                  translate_fn=None, run_async=None, position=None, level_source=None,
                  translate_backend=None, schedule_main=None, auto_translate=False,
                  auto_translate_fn=None, live_input_session=None, language=None,
-                 language_change=None, language_source=None):
+                 language_change=None, language_source=None,
+                 engine=None, engine_change=None, engine_source=None,
+                 preferences=None, preferences_path=None, on_quit=None):
         self.display_queue = display_queue
         self.font_size = font_size
         self.settings_path = settings_path
+        self._preferences_path = (preferences_path if preferences_path is not None else
+                                  os.path.join(os.path.dirname(settings_path), "live_settings.json")
+                                  if settings_path is not None else None)
+        self._live_settings = preferences if preferences is not None else ls.load_settings(self._preferences_path)
+        self._settings_window = None
+        self._context_menu = None
+        self._on_quit = on_quit
+        self._quit_requested = False
         self._debug_input = debug_input  # see _log_debug_input / main()'s --debug-input
         self._copy_fn = copy_fn if copy_fn is not None else _copy_text_to_pasteboard
         self._live_input = live_input_session if live_input_session is not None else live_input.LiveInputSession()
@@ -2398,6 +2438,10 @@ class _OverlayController:
         self._language_source = language_source
         self._language_pending = None
         self._language_generation = 0
+        self._engine = engine
+        self._engine_change = engine_change
+        self._engine_source = engine_source
+        self._engine_pending = None
         self._auto_translate = bool(auto_translate and (language is None or language in TRANSLATION_MODES))
         self._auto_translate_fn = auto_translate_fn
         self._live_translation_pending = {}  # utterance sequence -> source; insertion order is capture order
@@ -2421,6 +2465,7 @@ class _OverlayController:
             content.on_mouse_down = self._handle_mouse_down
             content.on_mouse_drag = self._handle_mouse_drag
             content.on_mouse_up = self._handle_mouse_up
+            content.on_context_menu = self._show_context_menu
             content.debug_input = debug_input
 
         # settings_path=None: geometry is built straight from the font_size
@@ -2629,6 +2674,9 @@ class _OverlayController:
         if getattr(self.renderer, "animating", False):
             return  # Target hit boxes are valid only after the shell settles.
         mouse = self._click_point(event)
+        if self._hits_settings(mouse):
+            self._show_settings()
+            return
         if self.geometry.top_anchored and self._hits_live_input(mouse):
             self._toggle_live_input()
             return
@@ -2923,6 +2971,9 @@ class _OverlayController:
         if getattr(self.renderer, "animating", False):
             return
         point = event.locationInWindow()  # global-monitor events have screen coordinates
+        if self._hits_settings((point.x, point.y)):
+            self._show_settings()
+            return
         box = _hit_icon((point.x, point.y), self._row_boxes)
         if box is not None:
             self._copy_box(box, "global mouseDown")
@@ -2933,6 +2984,88 @@ class _OverlayController:
             return
         if self._hits_live_input((point.x, point.y)):
             self._toggle_live_input()
+
+    def _hits_settings(self, point):
+        if not self._panel_visible:
+            return False
+        rect = getattr(self.renderer, "settings_frame", None)
+        return rect is not None and _point_in_rect(point, rect)
+
+    def _show_settings(self):
+        if self._settings_window is None:
+            from .live_settings_ui import LiveSettingsWindow
+            self._settings_window = LiveSettingsWindow(self)
+        self._settings_window.show()
+
+    def _show_context_menu(self):
+        if self._closed or self._quit_requested:
+            return None
+        if self._context_menu is None:
+            from .live_settings_ui import CaptionContextMenu
+            self._context_menu = CaptionContextMenu(self)
+        self._context_menu.quit_item.setEnabled_(self.can_quit)
+        return self._context_menu.menu
+
+    @property
+    def can_quit(self):
+        return not self._closed and not self._quit_requested and self._on_quit is not None
+
+    def request_quit(self):
+        """Ask the owning run loop to stop; its cleanup saves the transcript."""
+        if not self.can_quit:
+            return False
+        self._quit_requested = True
+        try:
+            self._on_quit()
+        except Exception:
+            self._quit_requested = False
+            raise
+        return True
+
+    def request_language(self, target):
+        if target not in LANGUAGE_MODES:
+            raise ValueError("言語モードの形式が不正です")
+        if self._language_pending is not None:
+            raise ValueError("言語の切り替え完了を待ってください")
+        if target == self._language:
+            return
+        if self._language_change is None or not self._language_change(target):
+            raise RuntimeError("言語を切り替えられません。少し待ってから再試行してください")
+        self._language_pending = target
+        self._last_state = None
+
+    def _apply_engine(self, engine):
+        self._engine = engine
+        if self._engine_pending == engine:
+            self._engine_pending = None
+        self._last_state = None
+        if self._settings_window is not None and self._settings_window.visible:
+            self._settings_window.refresh()
+
+    def set_transcribe_engine(self, engine):
+        engine = ls.validate_engine(engine)
+        if self._engine_pending is not None:
+            raise ValueError("エンジンの切り替え完了を待ってください")
+        previous = self._live_settings
+        updated = replace(previous, transcribe_engine=engine)
+        if engine == self._engine:
+            ls.save_settings(updated, self._preferences_path)
+            self._live_settings = updated
+            return
+        if self._engine_change is None or not self._engine_change(engine):
+            raise RuntimeError("音声認識エンジンを切り替えられません。少し待ってから再試行してください")
+        try:
+            ls.save_settings(updated, self._preferences_path)
+        except Exception:
+            if self._engine in ls.TRANSCRIBE_ENGINES:
+                try:
+                    self._engine_change(self._engine)
+                except Exception:
+                    pass
+            raise
+        self._engine_pending = engine
+        self._live_settings = updated
+        self._last_state = None
 
     def _hits_live_input(self, point):
         return False  # Live Input is toggled with Fn / the island-local L key
@@ -3241,6 +3374,9 @@ class _OverlayController:
                 if event[0] == "language":
                     self._apply_language(event[1])
                     continue
+                if event[0] == "engine":
+                    self._apply_engine(event[1])
+                    continue
                 before_text = self.model._text
                 before_ended = self.model._ended
                 before_id = self.model._utterance_id
@@ -3271,6 +3407,12 @@ class _OverlayController:
             language = self._language_source()
             if language == self._language_pending:
                 self._apply_language(language)
+        if self._engine_pending is not None and self._engine_source is not None:
+            engine = self._engine_source()
+            if engine == self._engine_pending:
+                self._apply_engine(engine)
+        if self._settings_window is not None and self._settings_window.visible:
+            self._settings_window.refresh()
 
         # Read the current pointer before deciding whether to hide: entering
         # just as the idle timeout expires must still keep the panel visible.
@@ -3455,6 +3597,12 @@ class _OverlayController:
         `finally` and live_avatar.cmd_menubar's `finally`, i.e. on every
         normal and Ctrl-C teardown path."""
         self._closed = True
+        if self._settings_window is not None:
+            self._settings_window.close()
+            self._settings_window = None
+        if self._context_menu is not None:
+            self._context_menu.close()
+            self._context_menu = None
         if self._fn_shortcut is not None:
             self._fn_shortcut.close()
             self._fn_shortcut = None
@@ -3524,7 +3672,9 @@ def attach_timer_based_overlay(display_queue, font_size=_DEFAULT_FONT_SIZE,
                                 settings_path=DEFAULT_SETTINGS_PATH, debug_input=False, position=None,
                                 level_source=None, translate_backend=None,
                                 auto_translate=False, language=None,
-                                language_change=None, language_source=None):
+                                language_change=None, language_source=None,
+                                engine=None, engine_change=None, engine_source=None,
+                                on_quit=None):
     """Build the panel + model on the CURRENT thread (must be the main
     thread -- AppKit UI objects are not thread-safe to create elsewhere) and
     return a controller with .tick(now=None). Does not start any timer of
@@ -3548,7 +3698,9 @@ def attach_timer_based_overlay(display_queue, font_size=_DEFAULT_FONT_SIZE,
                                debug_input=debug_input, position=position, level_source=level_source,
                                translate_backend=translate_backend,
                                auto_translate=auto_translate, language=language,
-                               language_change=language_change, language_source=language_source)
+                               language_change=language_change, language_source=language_source,
+                               engine=engine, engine_change=engine_change, engine_source=engine_source,
+                               on_quit=on_quit)
 
 
 def _dispatch_pending_events(appkit):
@@ -3586,7 +3738,8 @@ def _run_interactive_event_loop(app_helper):
 def run_console_overlay(display_queue, font_size=_DEFAULT_FONT_SIZE, settings_path=DEFAULT_SETTINGS_PATH,
                         position=None, level_source=None, translate_backend=None,
                         auto_translate=False, language=None, language_change=None,
-                        language_source=None, health_check=None):
+                        language_source=None, health_check=None,
+                        engine=None, engine_change=None, engine_source=None):
     """For a caller with no event loop of its own (live_avatar.cmd_transcribe
     / --transcribe-only): build the panel, drive it from a private NSTimer,
     and block the calling (main) thread in AppKit's console run loop until
@@ -3628,7 +3781,10 @@ def run_console_overlay(display_queue, font_size=_DEFAULT_FONT_SIZE, settings_pa
                                             settings_path=settings_path, position=position,
                                             level_source=level_source, translate_backend=translate_backend,
                                             auto_translate=auto_translate, language=language,
-                                            language_change=language_change, language_source=language_source)
+                                            language_change=language_change, language_source=language_source,
+                                            engine=engine, engine_change=engine_change,
+                                            engine_source=engine_source,
+                                            on_quit=AppHelper.stopEventLoop)
     failure = []
 
     def tick(_timer):

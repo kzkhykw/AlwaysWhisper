@@ -1094,8 +1094,28 @@ alwayswhisper live --captions-position dynamic-island
 alwayswhisper live --no-captions               # terminal + transcript files only
 alwayswhisper live --list-devices
 alwayswhisper live --device 3 --language en
+alwayswhisper live --engine whisper-api        # OpenAI Realtime streaming (word-by-word)
 alwayswhisper live --demo                     # no microphone/model; meter stays idle
 ```
+
+### Streaming word-by-word captions with OpenAI Realtime API
+
+By default `alwayswhisper live` runs locally with MLX Whisper. If you want
+recognized words to stream live while you speak (without waiting for a pause),
+install the `[api]` extra (`pip install 'alwayswhisper[live,api]'`), set
+`OPENAI_API_KEY` in your environment or `.env`, and switch to `whisper-api`:
+
+```bash
+alwayswhisper live --engine whisper-api                    # default: gpt-realtime-whisper
+alwayswhisper live --engine whisper-api --api-delay minimal
+alwayswhisper live --engine whisper-api --model gpt-4o-transcribe
+```
+
+You can also switch between **Local Whisper (mlx-whisper)** and **OpenAI Whisper
+API (streaming)** at any time without restarting from the **Settings** panel
+(click the `⚙` gear icon in the Dynamic Island header or right-click the
+overlay). The selected engine is saved to `~/.config/alwayswhisper/live_settings.json`
+and remembered on subsequent runs unless `--engine` is explicitly passed on the CLI.
 
 ### Capture meeting audio with headphones
 

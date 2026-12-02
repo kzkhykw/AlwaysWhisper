@@ -693,8 +693,21 @@ alwayswhisper live --captions-position dynamic-island
 alwayswhisper live --no-captions               # 画面表示なし、端末とファイルへの文字起こし
 alwayswhisper live --list-devices
 alwayswhisper live --device 3 --language ja
+alwayswhisper live --engine whisper-api        # OpenAI Realtime API（逐次文字表示）
 alwayswhisper live --demo                     # マイク／モデル不要の表示確認
 ```
+
+### OpenAI Realtime API による逐次文字表示モード
+
+既定ではローカルの MLX Whisper で動作しますが、話している最中から認識した単語をリアルタイムに逐次表示したい場合は `[api]` エクストラ（`pip install 'alwayswhisper[live,api]'`）を入れ、環境変数または `.env` に `OPENAI_API_KEY` を設定して `whisper-api` エンジンを使えます。
+
+```bash
+alwayswhisper live --engine whisper-api                    # 既定: gpt-realtime-whisper
+alwayswhisper live --engine whisper-api --api-delay minimal
+alwayswhisper live --engine whisper-api --model gpt-4o-transcribe
+```
+
+実行中に Dynamic Island ヘッダーの歯車アイコン（`⚙`）または字幕の右クリックメニューから「音声入力の設定…」を開くと、**ローカル Whisper（mlx-whisper）** と **OpenAI Whisper API（逐次表示）** を再起動なしで切り替えられます。選んだエンジンは `~/.config/alwayswhisper/live_settings.json` に保存され、次回起動時にも引き継がれます（CLI で `--engine` を明示した場合はそちらが優先されます）。
 
 ### イヤホンでMeet・Zoomの相手の声も取り込む
 
