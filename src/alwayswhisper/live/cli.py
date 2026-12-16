@@ -20,6 +20,7 @@ API_DEFAULT_MODEL = "gpt-realtime-whisper"
 _ENGINE_DEFAULT_MODELS = {
     "whisper": DEFAULT_MODEL,
     "whisper-api": API_DEFAULT_MODEL,
+    "cohere": "CohereLabs/cohere-transcribe-2.0",
 }
 
 
@@ -38,6 +39,15 @@ def _resolve_model(engine, explicit):
 def _apply_live_settings(args):
     from .live_settings import load_settings
     settings = load_settings()
+    if (not getattr(args, "_engine_explicit", False)
+            and getattr(args, "engine", "whisper") == "whisper"
+            and settings.transcribe_engine == "cohere"):
+        if importlib.util.find_spec("transformers") is not None:
+            args.engine = "cohere"
+        else:
+            print("[live-settings] Saved Cohere Transcribe 2 engine requires transformers "
+                  "(pip install 'alwayswhisper[cohere]'); falling back to local Whisper.",
+                  file=sys.stderr)
     if (not getattr(args, "_engine_explicit", False)
             and getattr(args, "engine", "whisper") == "whisper"
             and settings.transcribe_engine == "whisper-api"):
@@ -73,8 +83,9 @@ def configure_parser(parser):
     parser.add_argument("--sample-rate", type=positive_float, default=None)
     parser.add_argument("--engine", choices=list(_ENGINE_DEFAULT_MODELS), default="whisper",
                         action=_TrackExplicitEngineAction,
-                        help="transcription engine: whisper (default, local MLX Whisper) or "
-                             "whisper-api (OpenAI Realtime API streaming word-by-word transcription)")
+                        help="transcription engine: whisper (default, local MLX Whisper), "
+                             "whisper-api (OpenAI Realtime API streaming word-by-word transcription), "
+                             "or cohere (local Cohere Transcribe 2 via transformers, word timestamps)")
     parser.add_argument("--model", default=None,
                         help="ASR model id; default depends on --engine "
                              f"(whisper: {DEFAULT_MODEL}; whisper-api: {API_DEFAULT_MODEL}, "
@@ -96,6 +107,10 @@ def configure_parser(parser):
     parser.add_argument("--ui-language", choices=("ja", "en"),
                         help="display language, remembered for future runs / 表示言語（記憶します）")
     parser.add_argument("--glossary", type=Path, help="UTF-8 vocabulary/bias prompt file")
+    parser.add_argument("--replacements", type=Path, default=None,
+                        help="UTF-8 'heard => written' replacement rules for live captions "
+                             "(default: $ALWAYSWHISPER_REPLACEMENTS or "
+                             "~/.config/alwayswhisper/replacements.txt)")
     folders = parser.add_mutually_exclusive_group()
     folders.add_argument("--transcript-dir", type=Path,
                          help="transcript folder for this run (otherwise use the remembered folder)")
@@ -197,6 +212,14 @@ def run(args):
             raise RuntimeError("Install OpenAI Realtime support with: pip install 'alwayswhisper[api]'")
         if not openai_realtime_transcriber.resolve_api_key():
             raise RuntimeError("OPENAI_API_KEY is not set (add it to your environment or .env)")
+    elif engine == "cohere":
+        if importlib.util.find_spec("transformers") is None:
+            raise RuntimeError("Cohere Transcribe 2 needs transformers. Install with: "
+                               "pip install 'alwayswhisper[cohere]'")
+        if importlib.util.find_spec("mlx_whisper") is None:
+            # Cohere falls back to local MLX Whisper if its model cannot load.
+            print("[live] mlx_whisper is not installed; Cohere cannot fall back to Whisper "
+                  "if it fails to load.", file=sys.stderr)
     else:
         if platform.machine() != "arm64":
             raise RuntimeError("Live transcription uses MLX Whisper and requires Apple Silicon.")
@@ -234,6 +257,7 @@ def run(args):
             display_queue=display_queue, gate=args.gate,
             max_sec=args.max_sec, silence_sec=args.silence_sec,
             translate_backend="local",
+            replacements_file=args.replacements,
             async_caption_translation=args.captions and args.async_caption_translation,
             api_delay=getattr(args, "api_delay", "low"),
         )

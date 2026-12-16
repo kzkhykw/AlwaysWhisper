@@ -709,6 +709,56 @@ alwayswhisper live --engine whisper-api --model gpt-4o-transcribe
 
 実行中に Dynamic Island ヘッダーの歯車アイコン（`⚙`）または字幕の右クリックメニューから「音声入力の設定…」を開くと、**ローカル Whisper（mlx-whisper）** と **OpenAI Whisper API（逐次表示）** を再起動なしで切り替えられます。選んだエンジンは `~/.config/alwayswhisper/live_settings.json` に保存され、次回起動時にも引き継がれます（CLI で `--engine` を明示した場合はそちらが優先されます）。
 
+### 任意: ローカル Cohere Transcribe 2 エンジン
+
+ライブ字幕の音声認識は、既定では**ローカルの MLX Whisper** のままです。任意で
+**Cohere Transcribe 2**（`CohereLabs/cohere-transcribe-2.0`）も選べます。`transformers` を使って Apple Silicon（MPS）または CPU でローカル実行します。
+
+```bash
+pip install 'alwayswhisper[cohere]'   # transformers（Cohere ASR v2 対応の git main）, torch, soundfile
+hf download CohereLabs/cohere-transcribe-2.0   # または ...-2.0-nano
+alwayswhisper live --engine cohere
+alwayswhisper live --engine cohere --model nano
+```
+
+モデルはローカルの Hugging Face キャッシュからのみ読み込むので、最初に一度ダウンロードしてください。Cohere を読み込めない場合はローカル Whisper に切り替わります。設定パネルの**ローカル Cohere Transcribe 2** からも選べて、選択は `~/.config/alwayswhisper/live_settings.json` に保存されます。
+
+Cohere は日本語の発話の末尾に `。` を付けることが多いため、`cohere` エンジンのときだけ末尾の `。` / `．`（日本語文の末尾の `.`）を字幕と文字起こしから取り除きます。`？` `！` や文中の句読点は残り、英語の末尾の `.` も残ります。
+
+### 任意: ライブ字幕の置換リスト
+
+音声認識が名前を似た音の別の語で書くことがあります。`~/.config/alwayswhisper/replacements.txt`（または `--replacements PATH`、環境変数 `ALWAYSWHISPER_REPLACEMENTS`）に置換ルールを書くと、すべてのエンジンで、字幕の表示と保存の前に置き換えます。
+
+```text
+# 認識された語 => 正しい表記
+ききちがい => 正しい表記
+re:正規表現 => 正しい表記
+```
+
+既定では置換ルールはありません。
+
+### 任意: ローカルLLMに Loyal を使う
+
+字幕の自動翻訳は、既定では**ローカル Ollama の `qwen3.5:9b`** を使います。同じ Ollama 互換の呼び出しを、`llama-server` で動かすローカルの Qwen 系モデル **Loyal** に向けることもできます。標準ライブラリだけで動く小さなシムが、Ollama の `/api/chat` を llama-server の OpenAI 互換 `/v1/chat/completions` に変換します。
+
+```bash
+# 1. モデルに対応した llama-server で Loyal を 127.0.0.1:8080 に起動
+llama-server --model loyal-6gb.gguf --alias loyal --host 127.0.0.1 --port 8080 --jinja
+
+# 2. Ollama 互換シムを 127.0.0.1:11435 に起動
+python -m alwayswhisper.live.loyal_ollama_shim
+
+# 3. ローカルLLMの呼び出しをシムに向ける（.env に書いてもよい）
+LOCAL_LLM_BACKEND=loyal alwayswhisper live --language ja-en
+```
+
+- `LOCAL_LLM_BACKEND`: 既定 `ollama`。`loyal` でシム（`http://127.0.0.1:11435/api/chat`）に送ります
+- `OLLAMA_API_URL`: 接続先を直接指定します。`LOCAL_LLM_BACKEND` より優先されます
+- `OLLAMA_TRANSLATE_MODEL`: 既定 `qwen3.5:9b`。シムはこの名前を無視して Loyal を使います
+- `LOCAL_LLM_TIMEOUT_SEC`: ローカルLLMのタイムアウト（既定 20 秒）。Loyal の初回が遅い場合に延ばします
+
+シムは `127.0.0.1` だけで待ち受け、`LOYAL_UPSTREAM`（既定 `http://127.0.0.1:8080`）に転送します。起動時に翻訳プロンプトで Loyal のプロンプトキャッシュを温めます（`LOYAL_WARMUP=0` で無効）。`LOCAL_LLM_BACKEND=loyal` を消せば Ollama に戻ります。
+
 ### イヤホンでMeet・Zoomの相手の声も取り込む
 
 `--audio-source` で入力元を選べます。既定は従来どおりマイクのみです。

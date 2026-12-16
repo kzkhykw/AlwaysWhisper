@@ -33,6 +33,9 @@ import urllib.request
 DEFAULT_MODEL = "google/gemini-2.5-flash-lite"
 DEFAULT_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_TIMEOUT_SEC = 20.0
+LOCAL_TIMEOUT_ENV = "LOCAL_LLM_TIMEOUT_SEC"  # optional .env/env override for local (e.g. Loyal) calls
+LOCAL_BACKEND_ENV = "LOCAL_LLM_BACKEND"  # ollama (default) or loyal
+LOYAL_SHIM_API_URL = "http://127.0.0.1:11435/api/chat"
 DEFAULT_BACKEND = "openrouter"
 BACKENDS = ("openrouter", "local")
 BACKEND_ENV = "TRANSLATE_BACKEND"
@@ -270,7 +273,7 @@ def _translate_local(source, model, url, timeout, transport, direction):
     leave room for concurrent local speech recognition.
     """
     chosen_model = model or _env_value(LOCAL_MODEL_ENV) or DEFAULT_LOCAL_MODEL
-    endpoint = url or _env_value(LOCAL_API_URL_ENV) or DEFAULT_LOCAL_API_URL
+    endpoint = _local_endpoint(url)
     payload = {
         "model": chosen_model,
         "messages": build_payload(source, direction, chosen_model)["messages"],
@@ -301,6 +304,35 @@ def _translate_local(source, model, url, timeout, transport, direction):
     if not isinstance(content, str) or not content.strip():
         raise TranslationError("local translation returned empty text")
     return _strip_wrapping_quotes(content.strip())
+
+
+def _local_timeout(timeout):
+    """Timeout for local calls. An explicit non-default timeout wins; otherwise
+    LOCAL_LLM_TIMEOUT_SEC (environment, then .env) if set and positive, else
+    the 20 s default. Loyal's first call with a long prompt can take ~70 s
+    before the prompt cache is warm."""
+    if timeout != DEFAULT_TIMEOUT_SEC:
+        return timeout
+    raw = _env_value(LOCAL_TIMEOUT_ENV)
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else timeout
+
+
+def _local_endpoint(url):
+    """Ollama-compatible endpoint for local calls: explicit `url`, then
+    OLLAMA_API_URL, then the Loyal shim (127.0.0.1:11435) when
+    LOCAL_LLM_BACKEND=loyal, else local Ollama (127.0.0.1:11434)."""
+    if url:
+        return url
+    configured = _env_value(LOCAL_API_URL_ENV)
+    if configured:
+        return configured
+    if _env_value(LOCAL_BACKEND_ENV).strip().lower() == "loyal":
+        return LOYAL_SHIM_API_URL
+    return DEFAULT_LOCAL_API_URL
 
 
 def translate(text, api_key=None, model=None, url=None, timeout=DEFAULT_TIMEOUT_SEC, post_json=None,
@@ -337,7 +369,8 @@ def translate(text, api_key=None, model=None, url=None, timeout=DEFAULT_TIMEOUT_
             f"unknown translation backend {chosen_backend!r}; set {BACKEND_ENV} to openrouter or local")
     transport = post_json if post_json is not None else _post_json
     if chosen_backend == "local":
-        return _translate_local(source, model, url, timeout, transport, direction)
+        return _translate_local(source, model, _local_endpoint(url), _local_timeout(timeout),
+                                transport, direction)
 
     key = api_key or _env_value(API_KEY_ENV)
     if not key:

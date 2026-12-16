@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import translator
+from . import replacements
 from .transcription_modes import LANGUAGE_MODES, TRANSLATION_MODES, recognition_language
 
 
@@ -1185,7 +1186,200 @@ def clean_transcription(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB
 # live_avatar.WHISPER_DEFAULT_MODEL.
 _WHISPER_FALLBACK_MODEL = "mlx-community/whisper-large-v3-mlx"
 _WHISPER_API_DEFAULT_MODEL = "gpt-realtime-whisper"
-SWITCHABLE_ENGINES = ("whisper", "whisper-api")
+SWITCHABLE_ENGINES = ("whisper", "whisper-api", "cohere")
+# Local Cohere Transcribe 2 (open weights, transformers on MPS/CPU). "nano" is
+# accepted through --model nano.
+COHERE_DEFAULT_MODEL = "CohereLabs/cohere-transcribe-2.0"
+_COHERE_MODEL_ALIASES = {"2b": COHERE_DEFAULT_MODEL, "nano": "CohereLabs/cohere-transcribe-2.0-nano"}
+
+
+def _model_for_local_engine(engine, local_model, initial_engine):
+    """Model id to load when the worker (re)enters a local engine.
+
+    The engine the session started with keeps its resolved cfg model (which
+    may be an explicit --model). A local engine reached later by a live
+    switch gets its own default, unless the remembered local model already
+    belongs to it.
+    """
+    if engine == initial_engine:
+        return local_model
+    if engine == "cohere":
+        if local_model and ("cohere" in local_model.lower() or local_model.lower() in _COHERE_MODEL_ALIASES):
+            return local_model
+        return COHERE_DEFAULT_MODEL
+    if engine == "whisper":
+        if local_model and "whisper" in local_model.lower():
+            return local_model
+        return _WHISPER_FALLBACK_MODEL
+    return local_model
+
+
+_JA_KUTEN = "\u3002\uff0e"  # 。 ．
+_JA_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]")
+
+
+def strip_trailing_kuten(text, language=None):
+    """Drop the sentence-final 。 Cohere Transcribe 2 puts at the end of a
+    Japanese utterance. Whisper usually leaves it off, and live captions are
+    one utterance per line.
+
+    Only trailing 。 / ． (and "." when the text is Japanese) are removed;
+    ？ ！ ? ! and punctuation inside the text stay. English text keeps its
+    final ".". Cohere's decoder prompt always asks for punctuation, so this
+    is done on the text.
+    """
+    t = (text or "").rstrip()
+    japanese = language == "ja" or (language is None and bool(_JA_SCRIPT_RE.search(t)))
+    if not japanese:
+        return text
+    cut = _JA_KUTEN + ". "
+    while t and t[-1] in cut:
+        t = t[:-1].rstrip()
+    return t
+
+
+def cohere_display_words(text, chunks):
+    """Whisper-style word dicts [{"word", "start", "end"}] from Cohere chunks.
+
+    Cohere times Japanese token by token and drops punctuation from its word
+    list, and English words carry no leading space. The live word display
+    prints units back to back and only uses them when they rebuild the
+    transcript text (whitespace ignored), and it breaks lines after 。！？.!?.
+    So each chunk is re-located in the text: whitespace/punctuation before it
+    goes in front of it (a space stays a space, so English words keep their
+    separator) and punctuation right after it is attached to it. If a chunk
+    cannot be located, the raw chunk texts are returned unchanged and the
+    display falls back to showing the utterance as one unit.
+    """
+    words = []
+    for c in chunks or []:
+        if isinstance(c, dict):
+            w, ts = c.get("text"), c.get("timestamp")
+        else:
+            w, ts = getattr(c, "text", None), getattr(c, "timestamp", None)
+        if not w or not ts or ts[0] is None or ts[1] is None:
+            continue
+        words.append([str(w), float(ts[0]), float(ts[1])])
+    raw = [{"word": w, "start": s_, "end": e_} for w, s_, e_ in words]
+    if not words or not text:
+        return raw
+    spans = []
+    pos = 0
+    for w, _, _ in words:
+        idx = text.find(w, pos)
+        if idx < 0:
+            return raw
+        spans.append([idx, idx + len(w)])
+        pos = idx + len(w)
+    out = []
+    consumed = 0  # end of text already assigned to earlier units
+    for i, ((w, s_, e_), (a, b)) in enumerate(zip(words, spans)):
+        lead = text[consumed:a]
+        nxt = spans[i + 1][0] if i + 1 < len(spans) else len(text)
+        trail = text[b:nxt]
+        # Trailing whitespace belongs to the next unit's lead.
+        trail_core = trail.rstrip()
+        piece = lead + text[a:b] + trail_core
+        consumed = b + len(trail_core)
+        if i + 1 == len(spans):
+            piece += trail[len(trail_core):]
+        out.append({"word": piece, "start": s_, "end": e_})
+    if "".join(o["word"] for o in out).split() != text.split():
+        return raw
+    return out
+
+
+def cohere_result_to_whisper(text, chunks, audio_sec, language=None):
+    """Map a Cohere transcript + word chunks to an mlx_whisper-shaped result.
+
+    One segment per utterance (the live gate already cut it), with "words".
+    Cohere has no no_speech_prob / avg_logprob / compression_ratio, so those
+    keys are absent and clean_segments() treats them as passing defaults; the
+    text-level gates (repetition, hallucination phrases) still apply.
+    """
+    text = (text or "").strip()
+    text = strip_trailing_kuten(text, language)
+    words = cohere_display_words(text, chunks)
+    if not text:
+        return {"text": "", "segments": []}
+    start = words[0]["start"] if words else 0.0
+    end = words[-1]["end"] if words else float(audio_sec)
+    return {
+        "text": text,
+        "segments": [{"id": 0, "start": float(start), "end": float(end),
+                      "text": text, "words": words}],
+    }
+
+
+
+def _load_cohere_fn(cfg):
+    """Load Cohere Transcribe 2 locally and return fn(audio16k) -> whisper-shaped result.
+
+    Runs in the child process. Weights are loaded from the local Hugging Face
+    cache only (local_files_only=True): live captions never download or call a
+    network service. Raises on any load failure so the caller can fall back to
+    whisper, like the qwen engine.
+    """
+    import os
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    import numpy as np
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    model_id = (cfg.get("model") or COHERE_DEFAULT_MODEL).strip()
+    model_id = _COHERE_MODEL_ALIASES.get(model_id.lower(), model_id)
+    if torch.backends.mps.is_available():
+        device, dtype = "mps", torch.bfloat16
+    else:
+        device, dtype = "cpu", torch.float32
+    processor = AutoProcessor.from_pretrained(model_id, local_files_only=True)
+    net = AutoModelForSpeechSeq2Seq.from_pretrained(
+        model_id, dtype=dtype, local_files_only=True).to(device).eval()
+    want_words = cfg.get("display_mode") == "word"
+
+    def fn(audio16k):
+        audio = np.asarray(audio16k, dtype=np.float32)
+        audio_sec = len(audio) / 16000.0
+        language = recognition_language(cfg["language"])
+        inputs = processor.apply_transcription_request(
+            audio, language=language, transcript_mode="verbatim")
+        chunk_index = inputs["audio_chunk_index"]
+        attention_mask = inputs["attention_mask"]
+        batch = {
+            k: inputs[k].to(device, dtype=net.dtype if k == "input_features" else None)
+            for k in ("input_features", "attention_mask", "decoder_input_ids")
+        }
+        with torch.inference_mode():
+            out = net.generate(**batch, return_alignment_logits=want_words)
+        if not want_words:
+            texts = processor.decode(out, skip_special_tokens=True, audio_chunk_index=chunk_index)
+            return cohere_result_to_whisper(texts[0] if texts else "", [], audio_sec, language)
+        texts = processor.decode(out.sequences, skip_special_tokens=True)
+        aligned = processor.align_word_timestamps(
+            texts, out.alignment_logits, attention_mask,
+            language=language, audio_chunk_index=chunk_index,
+        )[0]
+        text = aligned.get("text") or "".join(texts)
+        chunks = list(aligned.get("chunks") or [])
+        if aligned.get("unaligned_words"):
+            # Keep the text, but let the display fall back to one unit rather
+            # than show words whose timing is incomplete.
+            chunks = []
+        result = cohere_result_to_whisper(text, chunks, audio_sec, language)
+        result["language"] = language
+        return result
+
+    # Warm up once so the first real utterance does not pay the MPS compile cost.
+    try:
+        fn(np.zeros(16000, dtype=np.float32))
+    except Exception as exc:
+        print(f"[transcribe] cohere warm-up failed: {exc}", file=sys.stderr, flush=True)
+    return fn
+
+
+
+
 
 
 def _make_transcribe_fn(cfg):
@@ -1262,6 +1456,14 @@ def _make_transcribe_fn(cfg):
                 hit_cap = reached_token_cap(result, sample_len)
             return dict(result, _token_cap_reached=hit_cap)
         return fn
+
+    if engine == "cohere":
+        try:
+            cohere_fn = _load_cohere_fn(cfg)
+        except Exception as e:
+            print(f"[transcribe] cohere engine unavailable ({e}); falling back to whisper", flush=True)
+            return _whisper_fn(_WHISPER_FALLBACK_MODEL), "whisper"
+        return cohere_fn, "cohere"
 
     if engine == "qwen":
         try:
@@ -1369,9 +1571,12 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
     api_model = cfg.get("api_model") or (
         cfg["model"] if cfg.get("engine") == "whisper-api" else _WHISPER_API_DEFAULT_MODEL
     )
-    local_decoder = None
+    local_decoder = None  # lazily loaded (transcribe_fn, engine), cached across live switches
+    initial_engine = cfg.get("engine", "whisper")
+    local_decoders = {}  # engine -> (fn, engine_name), kept so switching back is instant
     transcribe_fn = None
     engine = cfg.get("engine", "whisper")
+    replace_rules = replacements.load_rules(cfg.get("replacements_file"))
 
     buf = SegmentBuffer(cfg["sr"], silence_sec=cfg["silence_sec"], min_speech_sec=cfg["min_speech_sec"],
                          max_sec=cfg["max_sec"], pre_roll_sec=cfg["pre_roll_sec"],
@@ -1421,6 +1626,14 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
             # single entry point for "the text" is worth more than the saving.)
             kept = clean_segments(result, **gates)
             text = clean_transcription(result, **gates)
+            if text and engine == "cohere":
+                # Cohere ends Japanese utterances with 。; drop it for the
+                # saved transcript and the captions alike.
+                text = strip_trailing_kuten(text, recognition_language(cfg["language"]))
+            if text and replace_rules:
+                # User replacements (replacements.txt), for every engine,
+                # before display and saving.
+                text = replacements.apply_rules(text, replace_rules)
             hit_cap = engine == "whisper" and result.get(
                 "_token_cap_reached",
                 reached_token_cap(result, decode_sample_len(len(audio16k) / 16000.0)),
@@ -1501,10 +1714,18 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
     def _run_local_loop():
         nonlocal local_decoder, transcribe_fn, engine, audio_t0
         nonlocal display_line_open, last_display_end_s
-        if local_decoder is None:
-            print(f"[transcribe] loading model {cfg['model']} (engine: {cfg.get('engine', 'whisper')}) ...",
+        current_local = cfg.get("engine", "whisper")
+        if current_local in local_decoders:
+            local_decoder = local_decoders[current_local]
+        else:
+            cfg["model"] = _model_for_local_engine(current_local, cfg["model"], initial_engine)
+            print(f"[transcribe] loading model {cfg['model']} (engine: {current_local}) ...",
                   flush=True)
             local_decoder = _make_transcribe_fn(cfg)
+            local_decoders[current_local] = local_decoder
+            if local_decoder[1] != current_local:
+                # Load failed and fell back (qwen/cohere -> whisper).
+                local_decoders[local_decoder[1]] = local_decoder
         transcribe_fn, engine = local_decoder
         while True:
             item = q.get()
@@ -1595,7 +1816,8 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
                     language_state=language_state,
                     writer=writer,
                     emit_display=_emit_display,
-                    clean_text_fn=lambda raw: clean_transcription({"text": raw}, prompt=cfg.get("prompt")),
+                    clean_text_fn=lambda raw: replacements.apply_rules(
+                        clean_transcription({"text": raw}, prompt=cfg.get("prompt")), replace_rules),
                     translate_fn=_translated_display_text,
                     close_writer=False,
                 )
@@ -1604,7 +1826,12 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
             if next_engine is None:
                 break
             cfg["engine"] = next_engine
-            cfg["model"] = api_model if next_engine == "whisper-api" else local_model
+            if next_engine == "whisper-api":
+                cfg["model"] = api_model
+            elif next_engine == initial_engine:
+                cfg["model"] = local_model
+            else:
+                cfg["model"] = _model_for_local_engine(next_engine, local_model, initial_engine)
             _set_engine_state(next_engine)
             _emit_display(display_q, ("engine", next_engine))
             print(f"[transcribe] engine → {next_engine} ({cfg['model']})", file=sys.stderr, flush=True)
@@ -1630,7 +1857,8 @@ class LiveTranscriber:
     def __init__(self, sr, model, language, out_dir, prompt=None, engine="whisper", display_mode="word",
                  display_queue=None, timing=False, gate=GATE_DEFAULT,
                  max_sec=MAX_SEC_DEFAULT, silence_sec=SILENCE_SEC_DEFAULT,
-                 translate_backend="local", async_caption_translation=False, api_delay="low"):
+                 translate_backend="local", async_caption_translation=False, api_delay="low",
+                 replacements_file=None):
         os.makedirs(out_dir, exist_ok=True)
         started = datetime.datetime.now()
         stamp = started.strftime("%Y%m%d_%H%M%S")
@@ -1665,7 +1893,9 @@ class LiveTranscriber:
             "translate_backend": translate_backend,
             "async_caption_translation": bool(async_caption_translation and language in TRANSLATION_MODES),
             "async_caption_translation_enabled": bool(async_caption_translation),
-            "engine": engine,   # "whisper" (default), "qwen", or "whisper-api"
+            "engine": engine,   # "whisper" (default), "qwen", "whisper-api", or "cohere"
+            # User replacements file (None = env / ~/.config/alwayswhisper/replacements.txt)
+            "replacements_file": str(replacements_file) if replacements_file else None,
             "display_mode": display_mode,  # "word" (default; streaming for whisper-api) or "sentence"
             "api_delay": api_delay,  # OpenAI gpt-realtime-whisper latency/accuracy knob
             # Diagnostic per-segment timing on stderr (--transcribe-timing).
@@ -1731,7 +1961,7 @@ class LiveTranscriber:
     def set_engine(self, engine):
         """Enqueue a bounded, nonblocking engine switch without restarting audio capture."""
         if engine not in SWITCHABLE_ENGINES:
-            raise ValueError("engine must be whisper or whisper-api")
+            raise ValueError("engine must be whisper, whisper-api or cohere")
         if engine == "whisper-api":
             import importlib.util
             from . import openai_realtime_transcriber
@@ -1739,6 +1969,11 @@ class LiveTranscriber:
                 raise RuntimeError("Install OpenAI Realtime support with: pip install 'alwayswhisper[api]'")
             if not openai_realtime_transcriber.resolve_api_key():
                 raise RuntimeError("OPENAI_API_KEY is not set (add it to your environment or .env)")
+        elif engine == "cohere":
+            import importlib.util
+            if importlib.util.find_spec("transformers") is None:
+                raise RuntimeError("Cohere Transcribe 2 needs transformers. Install with: "
+                                   "pip install 'alwayswhisper[cohere]'")
         elif engine == "whisper":
             import importlib.util
             import platform

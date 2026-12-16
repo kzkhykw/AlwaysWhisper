@@ -46,6 +46,13 @@ dependencies = [
 [project.optional-dependencies]
 api = ["openai>=1.0", "pydub>=0.25.1", "python-dotenv>=1.0", "websockets>=14.0"]
 dev = ["pytest>=8.0"]
+# Optional local Cohere Transcribe 2 live engine. Cohere ASR v2 support is on
+# transformers main until its next release.
+cohere = [
+    "transformers[audio] @ git+https://github.com/huggingface/transformers",
+    "torch>=2.4",
+    "soundfile>=0.12",
+]
 live = [
     "sounddevice>=0.5; sys_platform == 'darwin'",
     "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -68,3 +75,7 @@ packages = ["src/alwayswhisper"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.hatch.metadata]
+# Allow the git direct reference in the optional [cohere] extra.
+allow-direct-references = true

@@ -1117,6 +1117,80 @@ API (streaming)** at any time without restarting from the **Settings** panel
 overlay). The selected engine is saved to `~/.config/alwayswhisper/live_settings.json`
 and remembered on subsequent runs unless `--engine` is explicitly passed on the CLI.
 
+### Optional: local Cohere Transcribe 2 engine
+
+The default live speech recognition engine stays **local MLX Whisper**. You can
+optionally use **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`),
+which runs locally with `transformers` on Apple Silicon (MPS) or CPU:
+
+```bash
+pip install 'alwayswhisper[cohere]'   # transformers (git main, needed for Cohere ASR v2), torch, soundfile
+hf download CohereLabs/cohere-transcribe-2.0   # or: ...-2.0-nano
+alwayswhisper live --engine cohere
+alwayswhisper live --engine cohere --model nano   # smaller Cohere Transcribe 2 nano
+```
+
+The weights are read from the local Hugging Face cache only, so download them
+once before the first run. If Cohere cannot load (missing package or weights),
+the session falls back to local Whisper. You can also pick
+**ローカル Cohere Transcribe 2** in the Settings panel; the choice is saved to
+`~/.config/alwayswhisper/live_settings.json` (`transcribe_engine`).
+
+Cohere ends most Japanese utterances with `。`. For the `cohere` engine only,
+that trailing `。` / `．` (and a trailing `.` in Japanese text) is removed from
+captions and transcripts; `？`, `！` and punctuation inside the sentence stay,
+and English keeps its final `.`.
+
+### Optional: word replacements for live captions
+
+Speech recognition sometimes writes a name as a sound-alike word. List literal
+replacements in `~/.config/alwayswhisper/replacements.txt` (or pass
+`--replacements PATH`, or set `ALWAYSWHISPER_REPLACEMENTS`). Rules apply to
+every engine, before captions are shown or saved:
+
+```text
+# heard => written
+sound-alike => CorrectName
+re:pattern => CorrectName
+```
+
+There are no replacements by default.
+
+### Optional: Loyal as the local LLM backend
+
+Automatic caption translation uses **local Ollama with `qwen3.5:9b`** by
+default. You can point the same Ollama-compatible calls at **Loyal**, a local
+Qwen-based model served by `llama-server`, through a small stdlib shim that
+translates Ollama's `/api/chat` to llama-server's OpenAI-compatible
+`/v1/chat/completions`:
+
+```bash
+# 1. Start Loyal with a llama-server build that supports the model, on 127.0.0.1:8080
+llama-server --model loyal-6gb.gguf --alias loyal --host 127.0.0.1 --port 8080 --jinja
+
+# 2. Start the Ollama-compatible shim on 127.0.0.1:11435
+python -m alwayswhisper.live.loyal_ollama_shim
+
+# 3. Send AlwaysWhisper's local LLM calls to the shim
+LOCAL_LLM_BACKEND=loyal alwayswhisper live --language ja-en
+#    or, in .env in the launch directory:
+#    LOCAL_LLM_BACKEND=loyal
+```
+
+Settings (environment or `.env`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOCAL_LLM_BACKEND` | `ollama` | `loyal` sends local calls to the shim at `http://127.0.0.1:11435/api/chat` |
+| `OLLAMA_API_URL` | `http://127.0.0.1:11434/api/chat` | Explicit endpoint; wins over `LOCAL_LLM_BACKEND` |
+| `OLLAMA_TRANSLATE_MODEL` | `qwen3.5:9b` | Model name sent to the endpoint (the shim ignores it and uses Loyal) |
+| `LOCAL_LLM_TIMEOUT_SEC` | `20` | Timeout for local LLM calls; raise it for Loyal's slower first call |
+
+The shim listens only on `127.0.0.1`. It forwards to `LOYAL_UPSTREAM`
+(default `http://127.0.0.1:8080`) and warms Loyal's prompt cache with the
+translation prompts at startup (`LOYAL_WARMUP=0` disables that).
+Remove `LOCAL_LLM_BACKEND=loyal` to go back to Ollama.
+
 ### Capture meeting audio with headphones
 
 Choose the microphone, computer playback, or both. The default remains microphone-only.
