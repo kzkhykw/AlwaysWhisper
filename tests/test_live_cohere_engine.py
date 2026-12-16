@@ -213,3 +213,54 @@ def test_live_switch_between_whisper_and_cohere_loads_each_engine(tmp_path, monk
     # Each engine loads once; switching back reuses the cached decoder.
     assert loaded == [("whisper", "mlx-community/whisper-large-v3-mlx"),
                       ("cohere", lt.COHERE_DEFAULT_MODEL)]
+
+
+# --- Whisper outro/thanks phrase blacklist is Whisper-only --------------------
+# Cohere does not fabricate "ありがとうございます" / "ご視聴ありがとうございました"
+# on non-speech (measured 2026-12-16), so a real standalone thanks must survive
+# for Cohere while Whisper keeps dropping it.
+
+THANKS = ("ありがとうございます", "ありがとうございます。", "ありがとうございました。",
+          "はい、ありがとうございます", "ご視聴ありがとうございました")
+
+
+def test_phrase_blacklist_applies_to_whisper_engines_only():
+    assert lt.hallucination_phrases_for_engine("whisper")
+    assert lt.hallucination_phrases_for_engine("whisper-api")
+    assert lt.hallucination_phrases_for_engine("qwen")
+    assert not lt.hallucination_phrases_for_engine("cohere")
+
+
+def test_cohere_keeps_real_standalone_thanks():
+    for txt in THANKS:
+        result = lt.cohere_result_to_whisper(txt, [], 2.0, "ja")
+        kept = lt.clean_transcription(result, hallucination_phrases=False)
+        assert kept == lt.strip_trailing_kuten(txt, "ja"), txt
+        assert lt.clean_segments(result, hallucination_phrases=False), txt
+    # Results without segments fall back to the top-level text.
+    assert lt.clean_transcription({"text": "ありがとうございます"},
+                                  hallucination_phrases=False) == "ありがとうございます"
+
+
+def test_whisper_still_drops_standalone_thanks():
+    for txt in THANKS:
+        result = {"text": txt, "segments": [{"text": txt, "start": 0.0, "end": 2.0}]}
+        assert lt.clean_transcription(result) == "", txt
+        assert lt.clean_transcription(
+            result, hallucination_phrases=lt.hallucination_phrases_for_engine("whisper")) == "", txt
+        assert lt.clean_transcription({"text": txt}) == "", txt
+    assert lt.clean_transcription({"text": "Thank you for watching!"}) == ""
+
+
+def test_cohere_still_drops_symbol_only_and_repetition():
+    assert lt.clean_transcription(lt.cohere_result_to_whisper("♪〜", [], 2.0),
+                                  hallucination_phrases=False) == ""
+    loop = "サイト、サイト、サイト、サイト、サイト、サイト"
+    assert lt.clean_transcription(lt.cohere_result_to_whisper(loop, [], 2.0),
+                                  hallucination_phrases=False) == ""
+
+
+def test_worker_gates_phrase_blacklist_by_engine():
+    import inspect
+    src = inspect.getsource(lt)
+    assert '"hallucination_phrases": hallucination_phrases_for_engine(engine),' in src
