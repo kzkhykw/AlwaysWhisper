@@ -9,10 +9,11 @@ import tempfile
 
 
 DEFAULT_PATH = Path.home() / ".config/alwayswhisper/live_settings.json"
-TRANSCRIBE_ENGINES = ("whisper", "whisper-api")
+TRANSCRIBE_ENGINES = ("whisper", "whisper-api", "cohere")
 ENGINE_LABELS = {
     "whisper": "ローカル Whisper（mlx-whisper）",
     "whisper-api": "OpenAI Whisper API（逐次表示・gpt-realtime-whisper）",
+    "cohere": "ローカル Cohere Transcribe 2",
 }
 
 
