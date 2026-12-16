@@ -827,16 +827,36 @@ HALLUCINATION_PAIRS = (
 )
 
 
-def is_hallucination_text(text):
+# The phrase blacklist above targets Whisper's hallucinations on silence and
+# non-speech, and it also deletes a real standalone "ありがとうございます"
+# (dropped on purpose for Whisper, 2026-08-24). Cohere Transcribe 2 does not
+# fabricate these phrases: measured 2026-12-16 on 105 non-speech clips
+# (silence, room noise, breath, clicks, quiet windows and trailing silence
+# from real recordings), Cohere produced 0 phrases containing
+# ありがとう/ご視聴, while Whisper produced them on 17 clips (live glossary
+# prompt) and 92 (no prompt). So for Cohere the phrase checks are skipped and a
+# real "ありがとうございます" is kept; the symbol-only check still applies to
+# every engine.
+def hallucination_phrases_for_engine(engine):
+    """Whether the Whisper outro/thanks phrase blacklist applies to `engine`."""
+    return engine != "cohere"
+
+
+def is_hallucination_text(text, phrases=True):
     """True if `text` itself -- independent of Whisper's confidence signals
     -- looks like a music/silence hallucination: empty after normalization
     (symbol-only, e.g. "!" / "♪〜" / "。。。"), a canonical English outro
     phrase (e.g. "Thank you for watching!"), or a Japanese ご視聴/
     チャンネル登録 outro pair (e.g. "ご視聴ありがとうございました",
-    "チャンネル登録お願いします")."""
+    "チャンネル登録お願いします").
+
+    `phrases=False` keeps the symbol-only check but skips the phrase
+    blacklist (used for Cohere, see hallucination_phrases_for_engine)."""
     norm = _normalize_for_filter(text)
     if not norm:
         return True  # punctuation/symbol-only (e.g. "!", "♪〜") -- music hallucination
+    if not phrases:
+        return False
     if norm in HALLUCINATION_EXACT:
         return True
     return any(a in norm and b in norm for a, b in HALLUCINATION_PAIRS)
@@ -1073,7 +1093,8 @@ def is_prompt_echo(text, prompt):
 
 
 def clean_segments(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB_MIN,
-                   compression_max=COMPRESSION_MAX, prompt=None):
+                   compression_max=COMPRESSION_MAX, prompt=None,
+                   hallucination_phrases=True):
     """The sub-segments of an mlx_whisper result worth keeping, in order.
 
     Each kept segment is returned as a dict with its "text" already cleaned
@@ -1109,7 +1130,7 @@ def clean_segments(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB_MIN,
         if looks_like_repetition(txt):
             continue
         txt = collapse_immediate_repeat(txt)
-        if is_hallucination_text(txt):
+        if is_hallucination_text(txt, phrases=hallucination_phrases):
             continue
         if is_prompt_echo(txt, prompt):
             continue
@@ -1144,7 +1165,8 @@ def display_units(segments, text, offset_s=0.0):
 
 
 def clean_transcription(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB_MIN,
-                        compression_max=COMPRESSION_MAX, prompt=None):
+                        compression_max=COMPRESSION_MAX, prompt=None,
+                        hallucination_phrases=True):
     """Turn an mlx_whisper.transcribe() result into text to keep, or '' to drop.
 
     Joins the sub-segments clean_segments() kept (see it for every gate) and
@@ -1162,14 +1184,15 @@ def clean_transcription(result, no_speech_max=NO_SPEECH_MAX, logprob_min=LOGPROB
         text = " ".join(
             s["text"] for s in clean_segments(
                 result, no_speech_max=no_speech_max, logprob_min=logprob_min,
-                compression_max=compression_max, prompt=prompt)
+                compression_max=compression_max, prompt=prompt,
+                hallucination_phrases=hallucination_phrases)
         ).strip()
     else:
         text = (result.get("text") or "").strip()
         if looks_like_repetition(text):
             return ""
         text = collapse_immediate_repeat(text)
-        if is_hallucination_text(text) or is_prompt_echo(text, prompt):
+        if is_hallucination_text(text, phrases=hallucination_phrases) or is_prompt_echo(text, prompt):
             text = ""
     if not text or looks_like_repetition(text):
         return ""
@@ -1618,6 +1641,9 @@ def _worker(q, cfg, display_q=None, language_state=None, engine_state=None):
                 # What Whisper was biased with this session, so clean_segments
                 # can recognize the glossary being read back as speech.
                 "prompt": cfg.get("prompt"),
+                # Whisper outro/thanks phrase blacklist: on for Whisper (and a
+                # Cohere load failure that fell back to Whisper), off for Cohere.
+                "hallucination_phrases": hallucination_phrases_for_engine(engine),
             }
             # The same gates decide both what is written and what is shown:
             # kept feeds the word display below, text feeds the files -- see
