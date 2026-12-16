@@ -75,3 +75,7 @@ packages = ["src/alwayswhisper"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.hatch.metadata]
+# Allow the git direct reference in the optional [cohere] extra.
+allow-direct-references = true
